@@ -1,16 +1,13 @@
 import {
-	type AutocompleteProvider,
-	type EditorTextAssistProvider,
-	type EditorTheme,
-	type KeybindingsManager,
-	matchesKey,
-	type TUI,
-} from "@oh-my-pi/pi-tui";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+	getKeybindings,
+	type ExtensionComposerSnapshot,
+	type ExtensionUIContext,
+	type ExtensionWordCompletionHandle,
+} from "@oh-my-pi/pi-coding-agent";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { CompletionSnapshot } from "./client";
 import { type CompletionErrorHandler, CompletionController, type CompletionRequest } from "./controller";
 import { nextWordOf } from "./next-word";
-import { protectedTokensOf } from "./refine";
 
 /**
  * Where the prompt-refinement feature stands, reported through `onRefineStateChange`:
@@ -50,41 +47,35 @@ interface ActiveRefine {
 	readonly controller: AbortController;
 }
 
-/** Keep the native composer, spelling, menus, and ghost acceptance machinery. */
-export class PromptAutocompleteEditor extends CustomEditor {
-	#controller: CompletionController;
-	#keybindings: KeybindingsManager;
-	#onRefineStateChange: ((state: RefineState) => void) | undefined;
+/** Supply AI word completion without replacing omp's native composer. */
+export class PromptAutocompleteEditor {
+	readonly #ui: ExtensionUIContext;
+	readonly #controller: CompletionController;
+	readonly #onRefineStateChange: ((state: RefineState) => void) | undefined;
+	readonly #removeObserver: () => void;
+	readonly #removeKeyHandler: () => void;
+	#words: ExtensionWordCompletionHandle | undefined;
+	#state: ExtensionComposerSnapshot | undefined;
 	#enabled = true;
 	#disposed = false;
-	#autocompleteProvider?: AutocompleteProvider;
 	#refining: ActiveRefine | null = null;
 	#refined: { original: string; refined: string } | null = null;
 
-	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, options: PromptAutocompleteEditorOptions) {
-		super(tui, theme, keybindings);
-		this.#keybindings = keybindings;
+	constructor(ui: ExtensionUIContext, options: PromptAutocompleteEditorOptions) {
+		const composer = ui.composer;
+		if (!composer?.observe || !composer.addWordCompletionProvider) {
+			throw new Error("Prompt autocomplete requires omp's composer observation and word-completion extension APIs. Install an omp build with these APIs before loading this plugin.");
+		}
+		this.#ui = ui;
 		this.#onRefineStateChange = options.onRefineStateChange;
 		this.#controller = new CompletionController({
 			complete: options.complete,
 			onError: options.onError,
-			onUpdate: () => {
-				// Focus or menu state can change while inference is in flight.
-				this.#sync();
-				this.invalidate();
-				tui.requestRender();
-			},
+			onUpdate: () => this.#words?.invalidate(),
 		});
-	}
-
-	override setTextAssistProvider(provider: EditorTextAssistProvider | undefined): void {
-		// CustomEditor's constructor calls this override before subclass fields exist.
-		// Only the deferred callbacks touch subclass state. Preserve spelling's receiver.
-		super.setTextAssistProvider({
-			tryAutocorrect: provider?.tryAutocorrect?.bind(provider),
-			getWordReplacements: provider?.getWordReplacements?.bind(provider),
+		this.#words = composer.addWordCompletionProvider({
 			getWordCompletion: () => {
-				const snapshot = this.#sync();
+				const snapshot = this.#snapshot();
 				return snapshot ? this.#controller.getSuggestion(snapshot) : null;
 			},
 			wordCompletionFeedback: () => {
@@ -92,11 +83,16 @@ export class PromptAutocompleteEditor extends CustomEditor {
 				if (snapshot) this.#controller.dismiss(snapshot);
 			},
 		});
+		this.#removeObserver = composer.observe(state => {
+			this.#state = state;
+			this.#trackRefineDraft();
+			this.#sync();
+		});
+		this.#removeKeyHandler = composer.addKeyHandler(key => this.#handleKey(key));
 	}
 
-	override setAutocompleteProvider(provider: AutocompleteProvider): void {
-		this.#autocompleteProvider = provider;
-		super.setAutocompleteProvider(provider);
+	getText(): string {
+		return this.#ui.getEditorText();
 	}
 
 	setAutocompleteEnabled(enabled: boolean): void {
@@ -104,8 +100,7 @@ export class PromptAutocompleteEditor extends CustomEditor {
 		this.#enabled = enabled;
 		this.#controller.setEnabled(enabled);
 		this.#sync();
-		this.invalidate();
-		this.tui?.requestRender();
+		this.#words?.invalidate();
 	}
 
 	get refineState(): RefineState {
@@ -114,19 +109,17 @@ export class PromptAutocompleteEditor extends CustomEditor {
 		return { kind: "idle" };
 	}
 
-	/**
-	 * Start rewriting the current draft, cancelling any earlier job. Returns `undefined` for an
-	 * empty draft. The draft stays editable: typing, sending or Escape cancels the job.
-	 */
+	/** Start a rewrite while retaining the native draft, chips, and undo history. */
 	beginRefine(): RefineJob | undefined {
 		if (this.#disposed) return undefined;
 		const draft = this.getText();
 		if (!draft.trim()) return undefined;
-		this.#refining?.controller.abort();
+		this.cancelRefine();
 		const active: ActiveRefine = { draft, controller: new AbortController() };
 		this.#refining = active;
 		this.#refined = null;
 		this.#emitRefineState();
+		this.#sync();
 		const end = (): boolean => {
 			if (this.#refining !== active) return false;
 			this.#refining = null;
@@ -134,7 +127,7 @@ export class PromptAutocompleteEditor extends CustomEditor {
 		};
 		return {
 			draft,
-			protectedTokens: protectedTokensOf(draft, this.atomicTokenPattern, this.atoms.keys()),
+			protectedTokens: this.#state?.protectedTokens ?? [],
 			signal: active.controller.signal,
 			apply: text => {
 				if (!end()) return false;
@@ -142,100 +135,80 @@ export class PromptAutocompleteEditor extends CustomEditor {
 					this.#emitRefineState();
 					return false;
 				}
-				// setText empties the native undo stack; the refined state carries its own revert.
-				this.setText(text);
+				this.#ui.setEditorText(text);
 				this.#refined = { original: draft, refined: this.getText() };
 				this.#emitRefineState();
-				this.invalidate();
-				this.tui?.requestRender();
+				this.#sync();
+				this.#words?.invalidate();
 				return true;
 			},
 			finish: () => {
-				if (end()) this.#emitRefineState();
+				if (end()) {
+					this.#emitRefineState();
+					this.#sync();
+				}
 			},
 		};
 	}
 
-	/** Abort an in-flight rewrite. Returns true when there was one. */
 	cancelRefine(): boolean {
 		const active = this.#refining;
 		if (!active) return false;
 		this.#refining = null;
 		active.controller.abort();
 		this.#emitRefineState();
+		this.#sync();
 		return true;
 	}
 
 	dispose(): void {
 		if (this.#disposed) return;
-		this.cancelRefine();
 		this.#disposed = true;
+		this.cancelRefine();
 		this.#refined = null;
+		this.#removeObserver();
+		this.#removeKeyHandler();
 		this.#controller.dispose();
-		this.invalidate();
-		this.tui?.requestRender();
+		this.#words?.dispose();
+		this.#emitRefineState();
 	}
 
-	override render(width: number): readonly string[] {
+	#handleKey(key: KeyEvent): boolean {
+		if (this.#disposed || key.kind === "release") return false;
 		this.#trackRefineDraft();
-		this.#sync();
-		return super.render(width);
-	}
-
-	override handleInput(data: string): void {
-		// Refine owns Escape before the ghost, menus and the agent interrupt: it cancels an
-		// in-flight rewrite, or reverts an unedited one. The next Escape keeps its native meaning.
-		if (this.#refining && matchesKey(data, "escape")) {
+		if (this.#refining && key.id === "escape") {
 			this.cancelRefine();
-			return;
+			return true;
 		}
-		// Escape is the portable revert key; Windows Terminal swallows Ctrl+- (the undo default) for zoom.
+		const bindings = getKeybindings();
+		if (this.#refining && bindings.matches(key, "tui.input.submit")) this.cancelRefine();
 		if (
-			this.#refined &&
-			this.getText() === this.#refined.refined &&
-			(matchesKey(data, "escape") || this.#keybindings.matches(data, "tui.editor.undo"))
+			this.#refined && this.getText() === this.#refined.refined &&
+			(key.id === "escape" || bindings.matches(key, "tui.editor.undo"))
 		) {
 			const { original } = this.#refined;
 			this.#refined = null;
-			this.setText(original);
+			this.#ui.setEditorText(original);
 			this.#emitRefineState();
 			this.#sync();
-			this.invalidate();
-			this.tui?.requestRender();
-			return;
+			this.#words?.invalidate();
+			return true;
 		}
-		const snapshot = this.#sync();
-		// A menu owns Escape before the ghost; the next Escape still reaches the
-		// original CustomEditor interrupt/Vim handling after this snapshot is dismissed.
-		if (snapshot && matchesKey(data, "escape") && this.#controller.dismiss(snapshot)) {
-			this.invalidate();
-			this.tui?.requestRender();
-			return;
-		}
-		// Word-right at a shown ghost takes one word of it (Ctrl+→ / Alt+→ / Alt+F by default).
-		// Without a ghost the cursor is at a line end, where native word-right keeps its meaning.
-		if (snapshot && this.#keybindings.matches(data, "tui.editor.cursorWordRight")) {
+		const snapshot = this.#snapshot();
+		if (!snapshot) return false;
+		if (key.id === "escape" && this.#controller.dismiss(snapshot)) return true;
+		if (bindings.matches(key, "tui.editor.cursorWordRight")) {
 			const ghost = this.#controller.getSuggestion(snapshot);
 			if (ghost) {
-				this.insertText(nextWordOf(ghost));
-				this.#sync();
-				return;
+				this.#ui.composer!.insertText(nextWordOf(ghost));
+				return true;
 			}
 		}
-		try {
-			// Native Tab inserts its provisional space; native right-arrow inserts exactly.
-			super.handleInput(data);
-		} finally {
-			this.#trackRefineDraft();
-			this.#sync();
-		}
+		return false;
 	}
 
-	/** Editing or sending the draft cancels a pending rewrite and retires the undo offer. */
 	#trackRefineDraft(): void {
-		if (this.#refining && this.getText() !== this.#refining.draft) {
-			this.cancelRefine();
-		}
+		if (this.#refining && this.getText() !== this.#refining.draft) this.cancelRefine();
 		if (this.#refined && this.getText() !== this.#refined.refined) {
 			this.#refined = null;
 			this.#emitRefineState();
@@ -246,49 +219,32 @@ export class PromptAutocompleteEditor extends CustomEditor {
 		this.#onRefineStateChange?.(this.refineState);
 	}
 
-	#sync(): CompletionSnapshot | null {
-		const snapshot = this.#snapshot();
-		this.#controller.update(snapshot);
-		return snapshot;
+	#sync(): void {
+		this.#controller.update(this.#snapshot());
 	}
 
 	#snapshot(): CompletionSnapshot | null {
+		const state = this.#state;
 		if (
-			this.#disposed ||
-			!this.#enabled ||
-			// No ghost on a rewrite in flight or still unedited, so Escape always means revert there.
-			this.#refining ||
-			this.#refined ||
-			!this.focused ||
-			this.isShowingAutocomplete() ||
-			this.vimMode !== "insert"
-		) {
-			return null;
-		}
-		const lines = this.getLines();
-		const { line, col } = this.getCursor();
-		if (col !== lines[line].length) return null;
-		if (this.#autocompleteProvider?.getInlineHint?.(lines, line, col)) return null;
-
-		const text = lines.join("\n");
-		if (!text.trim() || /^[\/!]/.test(text.trimStart())) return null;
-		let offset = col;
-		for (let i = 0; i < line; i++) offset += lines[i].length + 1;
-		const prefix = text.slice(0, offset);
+			!state || this.#disposed || !this.#enabled || this.#refining || this.#refined ||
+			!state.focused || state.completing || (state.vimMode !== null && state.vimMode !== "insert") ||
+			state.inlineHint || state.text !== this.getText()
+		) return null;
+		const { text, cursor } = state;
+		if (cursor !== text.length && text[cursor] !== "\n") return null;
+		if (!text.trim() || /^[\/!$?]/.test(text.trimStart())) return null;
+		const prefix = text.slice(0, cursor);
 		if (!prefix.trim()) return null;
-
-		// Avoid racing file/model mentions and path/skill completion while their
-		// native menu is still loading. Code fences retain ordinary code suffixes.
 		const token = /(?:^|\s)(\S+)$/.exec(prefix)?.[1] ?? "";
 		if (/^[@^]/.test(token)) return null;
 		let fence: string | undefined;
-		for (let i = 0; i <= line; i++) {
-			const marker = /^\s*(`{3,}|~{3,})/.exec(lines[i])?.[1];
+		for (const line of prefix.split("\n")) {
+			const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
 			if (!marker) continue;
 			if (!fence) fence = marker;
 			else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
 		}
 		if (!fence && /[\\/]/.test(token)) return null;
-		return { prefix, suffix: text.slice(offset) };
+		return { prefix, suffix: text.slice(cursor) };
 	}
 }

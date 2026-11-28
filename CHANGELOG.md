@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Migrate from the removed `CustomEditor` / `setEditorComponent` API to native composer hooks and a removable word-completion provider. Requires an omp build exposing the composer observation and word-completion extension APIs; stock 19.2.1 does not yet include them.
+- Use reactive UI nodes and the native input widget for the refine picker. Keep preset selection, custom instructions, Tab editing, and Escape cancellation.
+- Keep native completion menus and spelling ahead of AI suggestions; cancel requests on cursor, draft, focus, or session changes. Preserve paste, image, skill, and model chips through prompt refinement.
+- Test editor integration against the real omp 19 composer and terminal renderer. Update host development dependencies to 19.2.1 and require Bun 1.4.4.
+
 ## 0.2.2 — 2026-10-09
 
 ### Fixed

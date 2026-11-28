@@ -1,25 +1,19 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
-import {
-	type AutocompleteProvider,
-	CURSOR_MARKER,
-	getEditorTheme,
-	getKeybindings,
-	ProcessTerminal,
-	TUI,
-} from "@oh-my-pi/pi-tui";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import { Composer } from "@oh-my-pi/pi-coding-agent/ui/composer/index";
 import type { CompletionSnapshot } from "../src/client";
 import { PromptAutocompleteEditor, type PromptAutocompleteEditorOptions, type RefineState } from "../src/editor";
 
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
 const restores: Array<{ mockRestore(): void }> = [];
-const editors: PromptAutocompleteEditor[] = [];
+const cleanups: Array<() => void> = [];
 const timers = new Map<NodeJS.Timeout, () => void>();
 let nextTimer = -1;
 
 beforeEach(() => {
-	// Control only the completion debounce, leaving native editor timers untouched.
 	restores.push(spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
 		if (ms !== 180) return realSetTimeout(callback, ms, ...args);
 		const id = nextTimer-- as unknown as NodeJS.Timeout;
@@ -33,7 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	for (const editor of editors.splice(0)) editor.dispose();
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 	for (const restore of restores.splice(0).reverse()) restore.mockRestore();
 	timers.clear();
 });
@@ -42,14 +36,28 @@ function createEditor(
 	complete: (snapshot: CompletionSnapshot, signal: AbortSignal) => Promise<string | null>,
 	options: Omit<PromptAutocompleteEditorOptions, "complete"> = {},
 ) {
-	const tui = new TUI(new ProcessTerminal());
-	// No terminal ownership or scheduler is needed for direct native editor rendering.
-	restores.push(spyOn(tui, "requestRender").mockImplementation(() => {}));
-	const editor = new PromptAutocompleteEditor(tui, getEditorTheme(), getKeybindings(), { complete, ...options });
-	editor.setSpellingFeatures({ typoDetection: false, autocorrect: false, autocomplete: "off" });
-	editor.focused = true;
-	editors.push(editor);
-	return editor;
+	return createRoot(dispose => {
+		const composer = new Composer();
+		const term = createTestTerminal(() => ({ main: [composer.node] }), { columns: 100, rows: 12 });
+		term.focus(composer.field);
+		// Same bridge as ExtensionUIController, over the real composer and terminal.
+		const ui = {
+			getEditorText: () => composer.text(),
+			setEditorText: (text: string) => composer.setText(text),
+			composer: {
+				observe: (listener: Parameters<Composer["observe"]>[0]) => composer.observe(listener, () => term.surface.focused() === composer.field),
+				addWordCompletionProvider: composer.addWordCompletionProvider.bind(composer),
+				addKeyHandler: (handler: Parameters<Composer["addKeyHandler"]>[0]) => composer.addKeyHandler(handler, { prepend: true }),
+				insertText: (text: string) => composer.insertText(text),
+			},
+		} as unknown as ExtensionUIContext;
+		const editor = new PromptAutocompleteEditor(ui, { complete, ...options });
+		cleanups.push(() => { editor.dispose(); term.dispose(); dispose(); });
+		return {
+			editor, composer, term,
+			screen: () => { term.render(); return term.screen().join("\n"); },
+		};
+	});
 }
 
 async function settle() {
@@ -64,446 +72,244 @@ async function debounce() {
 }
 
 function deferred() {
-	let resolve!: (value: string | null) => void;
-	const promise = new Promise<string | null>(done => { resolve = done; });
-	return { promise, resolve };
+	return Promise.withResolvers<string | null>();
 }
 
-function screen(editor: PromptAutocompleteEditor) {
-	// TUI consumes its private cursor marker before terminal ANSI processing.
-	return stripVTControlCharacters(editor.render(100).join("\n").replaceAll(CURSOR_MARKER, ""));
-}
-
-test("native Tab accepts a phrase and punctuation consumes its provisional space", async () => {
-	const editor = createEditor(async () => "the failure path");
-	editor.setText("Explain ");
-	editor.render(100);
+test("a completed request paints ghost text without changing the draft; native Tab accepts it", async () => {
+	const { composer, term, screen } = createEditor(async () => "the failure path");
+	composer.setText("Explain ");
 	await debounce();
-	expect(screen(editor)).toContain("the failure path");
-	expect(editor.getText()).toBe("Explain ");
-	editor.handleInput("\t");
-	expect(editor.getText()).toBe("Explain the failure path ");
-	editor.handleInput(".");
-	expect(editor.getText()).toBe("Explain the failure path.");
+	expect(screen()).toContain("the failure path");
+	expect(composer.text()).toBe("Explain ");
+	term.press("tab");
+	expect(composer.text()).toBe("Explain the failure path ");
 });
 
-test("right arrow inserts the exact code suffix without a space", async () => {
-	const editor = createEditor(async () => "value.map(transform);");
-	editor.setText("```ts\nreturn ");
-	editor.render(100);
+test("right arrow inserts a code suffix without a trailing space", async () => {
+	const { composer, term } = createEditor(async () => "value.map(transform);");
+	composer.setText("```ts\nreturn ");
 	await debounce();
-	editor.handleInput("\x1b[C");
-	expect(editor.getText()).toBe("```ts\nreturn value.map(transform);");
+	term.press("right");
+	expect(composer.text()).toBe("```ts\nreturn value.map(transform);");
 });
 
-test("Escape dismisses a shown suggestion before the original interrupt handler", async () => {
-	const editor = createEditor(async () => "the edge cases");
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	editor.setText("Cover ");
-	editor.render(100);
-	await debounce();
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(0);
-	expect(screen(editor)).not.toContain("the edge cases");
-	await debounce();
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(1);
-	expect(editor.getText()).toBe("Cover ");
-});
-
-test("Escape cancels an in-flight result and does not swallow the next interrupt", async () => {
-	const result = deferred();
-	let signal!: AbortSignal;
-	const editor = createEditor(async (_snapshot, requestSignal) => {
-		signal = requestSignal;
-		return result.promise;
-	});
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	editor.setText("Describe ");
-	editor.render(100);
-	await debounce();
-	editor.handleInput("\x1b");
-	expect(signal.aborted).toBe(true);
-	expect(interrupts).toBe(0);
-	result.resolve("a stale response");
-	await settle();
-	expect(screen(editor)).not.toContain("a stale response");
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(1);
-});
-
-test("Escape during debounce prevents inference", async () => {
+test("Escape dismisses a ghost and cancels a debounced request", async () => {
 	let calls = 0;
-	const editor = createEditor(async () => { calls++; return "anything"; });
-	editor.setText("Describe ");
-	editor.render(100);
-	editor.handleInput("\x1b");
+	const { composer, term, screen } = createEditor(async () => { calls++; return "the edge cases"; });
+	composer.setText("Cover ");
+	term.press("escape");
 	await debounce();
 	expect(calls).toBe(0);
+	composer.setText("Describe ");
+	await debounce();
+	expect(screen()).toContain("the edge cases");
+	term.press("escape");
+	expect(screen()).not.toContain("the edge cases");
+	expect(composer.text()).toBe("Describe ");
 });
 
-test("cursor movement aborts inference and right arrow mid-line only moves the cursor", async () => {
+test("Escape aborts inference and a backend that ignores abort cannot revive its result", async () => {
 	const result = deferred();
 	let signal!: AbortSignal;
-	const editor = createEditor(async (_snapshot, requestSignal) => {
-		signal = requestSignal;
-		return result.promise;
-	});
-	editor.setText("Explain");
-	editor.render(100);
+	const { composer, term, screen } = createEditor(async (_snapshot, requestSignal) => { signal = requestSignal; return result.promise; });
+	composer.setText("Describe ");
 	await debounce();
-	editor.handleInput("\x1b[D");
+	term.press("escape");
 	expect(signal.aborted).toBe(true);
-	result.resolve(" this stale phrase");
+	result.resolve("a stale response");
 	await settle();
-	expect(screen(editor)).not.toContain("this stale phrase");
-	editor.handleInput("\x1b[C");
-	expect(editor.getText()).toBe("Explain");
-	expect(editor.getCursor()).toEqual({ line: 0, col: 7 });
+	expect(screen()).not.toContain("a stale response");
 });
 
-test("external draft replacement cannot display or accept an old result", async () => {
-	const result = deferred();
-	const editor = createEditor(async () => result.promise);
-	editor.setText("Original ");
-	editor.render(100);
-	await debounce();
-	editor.setText("Replacement ");
-	result.resolve("old suggestion");
-	await settle();
-	expect(screen(editor)).not.toContain("old suggestion");
-	editor.handleInput("\x1b[C");
-	expect(editor.getText()).toBe("Replacement ");
+test("moving the cursor or replacing the draft invalidates in-flight completion", async () => {
+	for (const action of ["cursor", "replacement"] as const) {
+		const result = deferred();
+		let signal!: AbortSignal;
+		const { composer, term, screen } = createEditor(async (_snapshot, requestSignal) => { signal = requestSignal; return result.promise; });
+		composer.setText("Explain");
+		await debounce();
+		if (action === "cursor") term.press("left");
+		else composer.setText("Replacement ");
+		expect(signal.aborted).toBe(true);
+		result.resolve("this stale phrase");
+		await settle();
+		expect(screen()).not.toContain("this stale phrase");
+		term.press("right");
+		expect(composer.text()).toBe(action === "cursor" ? "Explain" : "Replacement ");
+	}
 });
 
-test("blur, disable, and disposal invalidate pending work without disabling editing", async () => {
+test("blur, disabling, and disposal cancel work without disabling native editing", async () => {
 	for (const action of ["blur", "disable", "dispose"] as const) {
 		const result = deferred();
 		let signal!: AbortSignal;
-		const editor = createEditor(async (_snapshot, requestSignal) => {
-			signal = requestSignal;
-			return result.promise;
-		});
-		editor.setText("Explain ");
-		editor.render(100);
+		const { editor, composer, term, screen } = createEditor(async (_snapshot, requestSignal) => { signal = requestSignal; return result.promise; });
+		composer.setText("Explain ");
 		await debounce();
-		if (action === "blur") editor.focused = false;
+		if (action === "blur") term.focus(null);
 		else if (action === "disable") editor.setAutocompleteEnabled(false);
 		else editor.dispose();
-		editor.render(100);
 		expect(signal.aborted).toBe(true);
 		result.resolve("stale suggestion");
 		await settle();
-		expect(screen(editor)).not.toContain("stale suggestion");
-		editor.handleInput("x");
-		expect(editor.getText()).toBe("Explain x");
+		expect(screen()).not.toContain("stale suggestion");
+		term.focus(composer.field);
+		term.type("x");
+		expect(composer.text()).toBe("Explain x");
 	}
 });
 
-test("reenabling completion permits a fresh result for the unchanged draft", async () => {
-	const editor = createEditor(async () => "the actual fix");
-	editor.setText("Describe ");
+test("reenabling completion requests a fresh result for the unchanged draft", async () => {
+	const { editor, composer, screen } = createEditor(async () => "the actual fix");
+	composer.setText("Describe ");
 	editor.setAutocompleteEnabled(false);
-	editor.render(100);
 	await debounce();
-	expect(screen(editor)).not.toContain("the actual fix");
+	expect(screen()).not.toContain("the actual fix");
 	editor.setAutocompleteEnabled(true);
 	await debounce();
-	expect(screen(editor)).toContain("the actual fix");
+	expect(screen()).toContain("the actual fix");
 });
 
-test("commands, shell drafts, mentions, and paths never start local inference", async () => {
+test("commands, shell drafts, mentions, and paths never start AI requests", async () => {
 	let calls = 0;
-	const editor = createEditor(async () => { calls++; return "unexpected"; });
-	for (const draft of ["", "   ", "/model gem", "  !git status", "Read @src", "Ask ^gemma", "Read ./src", "Read src/file", "Read C:\\src", "Use /skill"]) {
-		editor.setText(draft);
-		editor.render(100);
+	const { composer } = createEditor(async () => { calls++; return "unexpected"; });
+	for (const draft of ["", "   ", "/model gem", "  !git status", "$print(1)", "?aside", "Read @src", "Ask ^gemma", "Read ./src", "Read src/file", "Read C:\\src", "Use /skill"]) {
+		composer.setText(draft);
 		await debounce();
 	}
 	expect(calls).toBe(0);
 });
 
-test("full prompt snapshots preserve later lines and whitespace-ending fenced code", async () => {
+test("snapshots preserve later lines and whitespace-ending fenced code", async () => {
 	const snapshots: CompletionSnapshot[] = [];
-	const editor = createEditor(async snapshot => { snapshots.push(snapshot); return "next"; });
-	editor.setText("Explain this:\n```ts\nconst result = \n```\nThen summarize.");
-	editor.moveToMessageStart();
-	editor.handleInput("\x1b[B");
-	editor.handleInput("\x1b[B");
-	editor.moveToLineEnd();
-	editor.render(100);
+	const { composer } = createEditor(async snapshot => { snapshots.push(snapshot); return "next"; });
+	const prefix = "Explain this:\n```ts\nconst result = ";
+	composer.setText(`${prefix}\n\`\`\`\nThen summarize.`);
+	composer.setCursor(prefix.length);
 	await debounce();
-	expect(snapshots).toEqual([{
-		prefix: "Explain this:\n```ts\nconst result = ",
-		suffix: "\n```\nThen summarize.",
-	}]);
+	expect(snapshots).toEqual([{ prefix, suffix: "\n```\nThen summarize." }]);
 });
 
-function fileProvider(): AutocompleteProvider {
-	return {
-		getSuggestions: async () => ({ prefix: "", items: [{ value: "chosen.ts", label: "chosen.ts" }] }),
-		getForceFileSuggestions: async () => ({ prefix: "", items: [{ value: "chosen.ts", label: "chosen.ts" }] }),
-		applyCompletion: () => ({ lines: ["chosen.ts"], cursorLine: 0, cursorCol: 9 }),
-	};
-}
+test("native inline hints suppress AI completion", async () => {
+	let calls = 0;
+	const { composer, screen } = createEditor(async () => { calls++; return "a local phrase"; });
+	composer.setAutocomplete({
+		getSuggestions: async () => null,
+		applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+		getInlineHint: () => "native hint",
+	});
+	composer.setText("Explain ");
+	await debounce();
+	expect(screen()).toContain("native hint");
+	expect(calls).toBe(0);
+});
 
-test("a native file menu cancels pending ghost work and keeps Tab selection precedence", async () => {
+test("a native replacement popup cancels pending AI work and keeps Tab precedence", async () => {
 	const result = deferred();
 	let signal!: AbortSignal;
-	const editor = createEditor(async (_snapshot, requestSignal) => {
-		signal = requestSignal;
-		return result.promise;
-	});
-	editor.setAutocompleteProvider(fileProvider());
-	editor.setText("Read ");
-	editor.render(100);
+	const { composer, term, screen } = createEditor(async (_snapshot, requestSignal) => { signal = requestSignal; return result.promise; });
+	composer.setText("teh");
 	await debounce();
-	editor.handleInput("\t");
-	await settle();
-	expect(editor.isShowingAutocomplete()).toBe(true);
-	editor.render(100);
+	composer.showReplacements(0, 3, ["the"]);
 	expect(signal.aborted).toBe(true);
-	result.resolve("a model suggestion");
+	result.resolve(" ghost");
 	await settle();
-	expect(screen(editor)).not.toContain("a model suggestion");
-	editor.handleInput("\t");
-	expect(editor.getText()).toBe("chosen.ts");
+	expect(screen()).not.toContain(" ghost");
+	term.press("tab");
+	expect(composer.text()).toBe("the");
 });
 
-test("Escape closes a native menu before interrupting the agent", async () => {
-	const editor = createEditor(async () => null);
-	editor.setAutocompleteProvider(fileProvider());
-	editor.setText("Read ./");
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	editor.handleInput("\t");
-	await settle();
-	expect(editor.isShowingAutocomplete()).toBe(true);
-	editor.handleInput("\x1b");
-	expect(editor.isShowingAutocomplete()).toBe(false);
-	expect(interrupts).toBe(0);
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(1);
-});
-
-test("native inline hints take precedence and are not accepted as local phrases", async () => {
-	const editor = createEditor(async () => "a local phrase");
-	editor.setText("Explain ");
-	editor.render(100);
-	await debounce();
-	editor.setAutocompleteProvider({ ...fileProvider(), getInlineHint: () => "native hint" });
-	expect(screen(editor)).toContain("native hint");
-	expect(screen(editor)).not.toContain("a local phrase");
-	editor.handleInput("\x1b[C");
-	expect(editor.getText()).toBe("Explain ");
-});
-
-test("wrapping a spelling provider retains native autocorrection while replacing dictionary ghosts", async () => {
-	const editor = createEditor(async () => "the fix");
-	editor.setTextAssistProvider({
-		getWordCompletion: () => "dictionary-only",
-		tryAutocorrect: (lines, line, col) => lines[line].slice(0, col) === "teh " ? { replaceLen: 4, insert: "the " } : null,
-	});
-	editor.setText("teh");
-	editor.handleInput(" ");
-	await settle();
-	expect(editor.getText()).toBe("the ");
-	await debounce();
-	expect(screen(editor)).toContain("the fix");
-	expect(screen(editor)).not.toContain("dictionary-only");
-});
-
-test("spelling replacements remain selectable through the native spelling menu", async () => {
-	const editor = createEditor(async () => " ghost");
-	editor.setTextAssistProvider({
-		getWordReplacements: () => ({ line: 0, startCol: 0, endCol: 3, items: ["the"] }),
-	});
-	editor.setText("teh");
-	editor.handleInput("\x1b[46;5u");
-	await settle();
-	expect(editor.isShowingAutocomplete()).toBe(true);
-	editor.handleInput("\t");
-	expect(editor.getText()).toBe("the");
-});
-
-const CTRL_RIGHT = "\x1b[1;5C";
-const CTRL_MINUS = "\x1b[45;5u";
-
-test("Ctrl+Right accepts the ghost one word at a time without refetching", async () => {
+test("Ctrl+Right accepts Unicode words one at a time without refetching", async () => {
 	let calls = 0;
-	const editor = createEditor(async () => {
-		calls++;
-		return "led API requests.";
-	});
-	editor.setText("Please add error handling for fai");
-	editor.render(100);
+	const { composer, term, screen } = createEditor(async () => { calls++; return "led API requests."; });
+	composer.setText("Please add error handling for fai");
 	await debounce();
-	editor.handleInput(CTRL_RIGHT);
-	expect(editor.getText()).toBe("Please add error handling for failed");
-	expect(screen(editor)).toContain(" API requests.");
-	editor.handleInput(CTRL_RIGHT);
-	expect(editor.getText()).toBe("Please add error handling for failed API");
-	editor.handleInput(CTRL_RIGHT);
-	expect(editor.getText()).toBe("Please add error handling for failed API requests.");
+	term.press("ctrl+right");
+	expect(composer.text()).toBe("Please add error handling for failed");
+	expect(screen()).toContain(" API requests.");
+	term.press("ctrl+right");
+	term.press("ctrl+right");
+	expect(composer.text()).toBe("Please add error handling for failed API requests.");
 	expect(calls).toBe(1);
-	// Exhausted: the next press is native word-right at the line end and inserts nothing.
-	editor.handleInput(CTRL_RIGHT);
-	expect(editor.getText()).toBe("Please add error handling for failed API requests.");
-});
-
-test("Ctrl+Right steps through Thai suggestions by dictionary word", async () => {
-	const editor = createEditor(async () => "แก้บั๊กในไฟล์นี้");
-	editor.setText("ช่วย");
-	editor.render(100);
+	const thai = createEditor(async () => "แก้บั๊กในไฟล์นี้");
+	thai.composer.setText("ช่วย");
 	await debounce();
-	editor.handleInput(CTRL_RIGHT);
-	const accepted = editor.getText().slice("ช่วย".length);
+	thai.term.press("ctrl+right");
+	const accepted = thai.composer.text().slice("ช่วย".length);
 	expect(accepted.length).toBeGreaterThan(0);
 	expect("แก้บั๊กในไฟล์นี้".startsWith(accepted)).toBe(true);
 	expect(accepted).not.toBe("แก้บั๊กในไฟล์นี้");
 });
 
-test("Ctrl+Right without a ghost keeps native word movement", async () => {
-	const editor = createEditor(async () => null);
-	editor.setText("Explain this change");
-	editor.moveToMessageStart();
-	editor.handleInput(CTRL_RIGHT);
-	expect(editor.getText()).toBe("Explain this change");
-	expect(editor.getCursor().col).toBeGreaterThan(0);
+test("Escape and undo restore a refined draft without submitting it", () => {
+	for (const key of ["escape", "ctrl+-"]) {
+		const states: RefineState["kind"][] = [];
+		const { editor, composer, term } = createEditor(async () => null, { onRefineStateChange: state => states.push(state.kind) });
+		editor.setAutocompleteEnabled(false);
+		composer.setText("pls fix teh bug");
+		const job = editor.beginRefine()!;
+		expect(job.apply("Please fix the bug.")).toBe(true);
+		term.press(key);
+		expect(composer.text()).toBe("pls fix teh bug");
+		expect(states).toEqual(["refining", "refined", "idle"]);
+	}
 });
 
-function refineRecorder() {
-	const states: RefineState["kind"][] = [];
-	return { states, onRefineStateChange: (state: RefineState) => states.push(state.kind) };
-}
-
-test("Escape after a rewrite restores the original without interrupting the agent", () => {
-	const recorder = refineRecorder();
-	const editor = createEditor(async () => null, recorder);
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	// Isolate from ghost dismissal, which owns the next Escape while a ghost request is pending.
-	editor.setAutocompleteEnabled(false);
-	editor.setText("pls fix teh bug");
-	const job = editor.beginRefine()!;
-	expect(job.draft).toBe("pls fix teh bug");
-	expect(editor.refineState.kind).toBe("refining");
-	expect(job.apply("Please fix the bug.")).toBe(true);
-	expect(editor.getText()).toBe("Please fix the bug.");
-	expect(editor.refineState).toEqual({ kind: "refined", original: "pls fix teh bug", refined: "Please fix the bug." });
-	editor.handleInput("\x1b");
-	expect(editor.getText()).toBe("pls fix teh bug");
-	expect(interrupts).toBe(0);
-	expect(recorder.states).toEqual(["refining", "refined", "idle"]);
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(1);
-});
-
-test("the undo key also restores the original where the terminal delivers it", () => {
-	const editor = createEditor(async () => null);
-	editor.setText("pls fix teh bug");
-	editor.beginRefine()!.apply("Please fix the bug.");
-	editor.handleInput(CTRL_MINUS);
-	expect(editor.getText()).toBe("pls fix teh bug");
-});
-
-test("no ghost is offered on an unedited rewrite, so Escape cannot be spent dismissing one", async () => {
+test("a rewrite and its unedited result suppress ghost work until the user edits", async () => {
 	let calls = 0;
-	const editor = createEditor(async () => { calls++; return " ghost"; });
-	editor.setText("pls fix teh bug");
-	editor.beginRefine()!.apply("Please fix the bug");
-	editor.render(100);
+	const { editor, composer, term, screen } = createEditor(async () => { calls++; return " ghost"; });
+	composer.setText("draft");
+	const job = editor.beginRefine()!;
 	await debounce();
 	expect(calls).toBe(0);
-	editor.handleInput("\x1b");
-	expect(editor.getText()).toBe("pls fix teh bug");
-});
-
-test("editing a rewrite retires the revert so Escape and undo are native again", () => {
-	const recorder = refineRecorder();
-	const editor = createEditor(async () => null, recorder);
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	editor.setAutocompleteEnabled(false);
-	editor.setText("draft");
-	editor.beginRefine()!.apply("Rewritten draft");
-	editor.handleInput("!");
+	job.apply("Rewritten draft");
+	await debounce();
+	expect(screen()).not.toContain(" ghost");
+	expect(calls).toBe(0);
+	term.type("!");
 	expect(editor.refineState.kind).toBe("idle");
-	editor.handleInput(CTRL_MINUS);
-	expect(editor.getText()).toBe("Rewritten draft");
-	editor.handleInput("\x1b");
-	expect(editor.getText()).toBe("Rewritten draft");
-	expect(interrupts).toBe(1);
+	term.press("ctrl+-");
+	expect(composer.text()).toBe("Rewritten draft");
 });
 
-test("Escape cancels an in-flight rewrite without interrupting the agent", () => {
-	const editor = createEditor(async () => null);
-	let interrupts = 0;
-	editor.onEscape = () => { interrupts++; };
-	// Isolate refine from ghost dismissal, which owns the next Escape while a ghost is pending.
-	editor.setAutocompleteEnabled(false);
-	editor.setText("Explain the cache");
+test("Escape, typing, sending, or disposal cancel a rewrite; late replies never clobber input", () => {
+	for (const action of ["escape", "typing", "send", "dispose"] as const) {
+		const { editor, composer, term } = createEditor(async () => null);
+		const sent: string[] = [];
+		composer.onSubmit = text => sent.push(text);
+		composer.setText("Ship it");
+		const job = editor.beginRefine()!;
+		if (action === "escape") term.press("escape");
+		else if (action === "typing") term.type("!");
+		else if (action === "send") term.press("enter");
+		else editor.dispose();
+		expect(job.signal.aborted).toBe(true);
+		expect(job.apply("Please ship it.")).toBe(false);
+		expect(composer.text()).toBe(action === "send" ? "" : action === "typing" ? "Ship it!" : "Ship it");
+		expect(sent).toEqual(action === "send" ? ["Ship it"] : []);
+	}
+});
+
+test("refinement protects real paste and model chips and preserves their expansions on send", () => {
+	const { editor, composer, term } = createEditor(async () => null);
+	composer.setText("Summarize ");
+	const pasted = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n");
+	composer.insertTextAttachment(pasted);
+	composer.insertAtom("^researcher", "anthropic/researcher");
+	const original = composer.text();
+	const tokens = editor.beginRefine()!.protectedTokens;
+	expect(tokens).toEqual([composer.chipLabel("paste", 1), "^researcher"]);
 	const job = editor.beginRefine()!;
-	editor.handleInput("\x1b");
-	expect(job.signal.aborted).toBe(true);
-	expect(interrupts).toBe(0);
-	expect(job.apply("Rewritten")).toBe(false);
-	expect(editor.getText()).toBe("Explain the cache");
-	editor.handleInput("\x1b");
-	expect(interrupts).toBe(1);
-});
-
-test("typing during a rewrite cancels it and a late result never clobbers the draft", () => {
-	const editor = createEditor(async () => null);
-	editor.setText("Explain the cache");
-	const job = editor.beginRefine()!;
-	editor.handleInput("s");
-	expect(job.signal.aborted).toBe(true);
-	expect(job.apply("Rewritten")).toBe(false);
-	expect(editor.getText()).toBe("Explain the caches");
-	expect(editor.refineState.kind).toBe("idle");
-});
-
-test("Enter during a rewrite sends the draft as-is and cancels the rewrite", () => {
-	const editor = createEditor(async () => null);
+	job.apply(`Please ${original}`);
 	const sent: string[] = [];
-	editor.onSubmit = text => { sent.push(text); editor.setText(""); };
-	editor.setText("Ship it");
-	const job = editor.beginRefine()!;
-	editor.handleInput("\r");
-	expect(sent).toEqual(["Ship it"]);
-	expect(job.signal.aborted).toBe(true);
-	expect(job.apply("Please ship it.")).toBe(false);
-	expect(editor.getText()).toBe("");
-});
-
-test("no ghost is requested while a rewrite is in flight", async () => {
-	let calls = 0;
-	const editor = createEditor(async () => { calls++; return "ghost"; });
-	editor.setText("Explain ");
-	editor.beginRefine();
-	editor.render(100);
-	await debounce();
-	expect(calls).toBe(0);
-	expect(screen(editor)).not.toContain("ghost");
-});
-
-test("rewrites record collapsed paste markers as protected placeholders", () => {
-	const editor = createEditor(async () => null);
-	editor.setText("Summarize ");
-	editor.moveToMessageEnd();
-	editor.insertPaste(Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n"));
-	const draft = editor.getText();
-	const marker = /\[Paste #\d+[^\]]*\]/.exec(draft)?.[0];
-	expect(marker).toBeDefined();
-	expect(editor.beginRefine()!.protectedTokens).toEqual([marker!]);
+	composer.onSubmit = text => sent.push(text);
+	term.press("enter");
+	expect(sent).toEqual([`Please Summarize ${pasted} anthropic/researcher `]);
 });
 
 test("an empty draft cannot start a rewrite", () => {
-	const editor = createEditor(async () => null);
-	editor.setText("   ");
+	const { editor, composer } = createEditor(async () => null);
+	composer.setText("   ");
 	expect(editor.beginRefine()).toBeUndefined();
 	expect(editor.refineState.kind).toBe("idle");
 });

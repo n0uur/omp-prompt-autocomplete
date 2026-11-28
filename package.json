@@ -33,16 +33,16 @@
 		]
 	},
 	"engines": {
-		"bun": ">=1.3.14"
+		"bun": ">=1.4.4"
 	},
 	"scripts": {
 		"test": "bun test tests",
 		"typecheck": "tsc --noEmit -p ."
 	},
 	"peerDependencies": {
-		"@oh-my-pi/pi-ai": ">=18.4.0",
-		"@oh-my-pi/pi-coding-agent": ">=18.4.0",
-		"@oh-my-pi/pi-tui": ">=18.4.0"
+		"@oh-my-pi/pi-ai": ">=19.2.1",
+		"@oh-my-pi/pi-coding-agent": ">=19.2.1",
+		"@oh-my-pi/pi-tui": ">=19.2.1"
 	},
 	"peerDependenciesMeta": {
 		"@oh-my-pi/pi-ai": {
@@ -56,9 +56,9 @@
 		}
 	},
 	"devDependencies": {
-		"@oh-my-pi/pi-ai": "18.4.4",
-		"@oh-my-pi/pi-coding-agent": "18.4.4",
-		"@oh-my-pi/pi-tui": "18.4.4",
+		"@oh-my-pi/pi-ai": "19.2.1",
+		"@oh-my-pi/pi-coding-agent": "19.2.1",
+		"@oh-my-pi/pi-tui": "19.2.1",
 		"@types/bun": "^1.3.0",
 		"typescript": "^5.9.0"
 	}

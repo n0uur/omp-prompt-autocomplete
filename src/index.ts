@@ -1,6 +1,5 @@
 import { completeSimple, type Model } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { KeyId } from "@oh-my-pi/pi-tui";
+import type { ExtensionAPI, ExtensionContext, KeyId } from "@oh-my-pi/pi-coding-agent";
 import { type CompletionSnapshot, completeSnapshot, MAX_COMPLETION_TOKENS } from "./client";
 import { collectPromptContext } from "./context";
 import { PromptAutocompleteEditor, type RefineState } from "./editor";
@@ -157,15 +156,14 @@ export default function promptAutocomplete(pi: ExtensionAPI): void {
 				.map(text => ({ label: text, description: "recent" })),
 			...REFINE_PRESETS.map(({ label, description }) => ({ label, description })),
 		];
-		const result = await ctx.ui.custom<PickerResult>((tui, theme, _keybindings, done) => {
+		const result = await ctx.ui.custom<PickerResult>((_ui, _theme, keybindings, done) => {
 			return new RefinePicker({
 				options,
 				initialIndex: Math.max(0, options.findIndex(option => option.label === lastChoice)),
 				draft,
-				theme,
+				keybindings,
 				done,
-				requestRender: () => tui.requestRender(),
-			});
+			}).node;
 		});
 		if (!result) return undefined;
 		const label = result.kind === "custom" ? result.text : result.label;
@@ -187,12 +185,14 @@ export default function promptAutocomplete(pi: ExtensionAPI): void {
 			ctx.ui.notify(`Prompt refine unavailable: ${error instanceof Error ? error.message : "no model"}.`, "warning");
 			return;
 		}
-		const picked = await pickInstruction(ctx, editor.getText());
-		// The picker may outlive the editor (session switch) or the draft (cleared meanwhile).
-		if (!picked || !editor) return;
+		const target = editor;
+		const draft = target.getText();
+		const picked = await pickInstruction(ctx, draft);
+		// A picker must never apply its choice to a different session or a newer draft.
+		if (!picked || editor !== target || target.getText() !== draft) return;
 		rememberChoice(picked.choice, picked.custom);
 		refineLabel = picked.choice.label;
-		const job = editor.beginRefine();
+		const job = target.beginRefine();
 		if (!job) return;
 		const sessionId = ctx.sessionManager.getSessionId();
 		try {
@@ -229,21 +229,21 @@ export default function promptAutocomplete(pi: ExtensionAPI): void {
 		}
 	}
 
-	pi.on("session_start", (_event, ctx) => {
+	function installEditor(_event: unknown, ctx: ExtensionContext): void {
 		if (!ctx.hasUI || ctx.mode !== "tui" || ctx.agent.kind !== "main") return;
 		resolved.autocomplete = undefined;
 		resolved.refine = undefined;
-		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
-			editor?.dispose();
-			editor = new PromptAutocompleteEditor(tui, theme, keybindings, {
-				complete: (snapshot, signal) => complete(ctx, snapshot, signal),
-				onError: error => reportError(ctx, error),
-				onRefineStateChange: state => showRefineState(ctx, state),
-			});
-			editor.setAutocompleteEnabled(enabled);
-			return editor;
+		editor?.dispose();
+		editor = undefined;
+		editor = new PromptAutocompleteEditor(ctx.ui, {
+			complete: (snapshot, signal) => complete(ctx, snapshot, signal),
+			onError: error => reportError(ctx, error),
+			onRefineStateChange: state => showRefineState(ctx, state),
 		});
-	});
+		editor.setAutocompleteEnabled(enabled);
+	}
+	pi.on("session_start", installEditor);
+	pi.on("session_switch", installEditor);
 
 	pi.on("session_shutdown", () => {
 		editor?.dispose();

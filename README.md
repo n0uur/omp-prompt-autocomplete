@@ -24,7 +24,9 @@ cd omp-prompt-autocomplete
 omp plugin link .
 ```
 
-Restart omp afterwards. Requirements: omp 18.4 or newer, and a login for the model used (by default `google-antigravity/gemini-3.1-flash-lite`; see [Models](#models)).
+Restart omp afterwards. This branch targets omp 19.2.1 or newer **with the composer observation and word-completion extension APIs** (`ctx.ui.composer.observe` and `addWordCompletionProvider`), plus Bun 1.4.4 or newer. Stock omp 19.2.1 does not expose these APIs yet; use the accompanying host patch until it is released. A missing API produces an actionable error instead of loading a partially working editor. Version 0.2.2 targets the old omp 18.4 editor API and does not work with omp 19's rewritten composer.
+
+You also need a login for the model used (by default `google-antigravity/gemini-3.1-flash-lite`; see [Models](#models)).
 
 ## Autocomplete
 
@@ -143,11 +145,11 @@ Source layout:
 | File | Role |
 | --- | --- |
 | `src/index.ts` | Extension entry: editor installation, model resolution, refine shortcut, `/autocomplete` command |
-| `src/editor.ts` | `CustomEditor` subclass: ghost integration, word-at-a-time accept, refine state (cancel, apply, undo) |
+| `src/editor.ts` | Native composer hooks: ghost provider, word-at-a-time accept, refine state (cancel, apply, undo) |
 | `src/controller.ts` | Debounced, cancellation-safe ghost suggestion state machine |
 | `src/client.ts` | Autocomplete request building and reply normalisation |
 | `src/refine.ts` | Refine presets, request building, placeholder protection, reply parsing |
-| `src/picker.ts` | Refine instruction picker component |
+| `src/picker.ts` | Reactive refine instruction picker with the native input widget |
 | `src/next-word.ts` | Unicode word segmentation for Ctrl+→ |
 | `src/context.ts` | Bounded session background collection |
 

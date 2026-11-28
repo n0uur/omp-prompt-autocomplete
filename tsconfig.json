@@ -4,6 +4,8 @@
 		"module": "ESNext",
 		"moduleResolution": "bundler",
 		"lib": ["ESNext"],
+		"jsx": "react-jsx",
+		"jsxImportSource": "@oh-my-pi/pi-tui",
 		"types": ["bun"],
 		"strict": true,
 		"noEmit": true,
